@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>坦克大战 - 人机对战</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #0a0a0a;
+  display: flex; justify-content: center; align-items: center;
+  min-height: 100vh; font-family: 'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  overflow: hidden; user-select: none;
+}
+canvas { display: block; border: 2px solid #333; border-radius: 4px; }
+#ui {
+  position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+  display: flex; gap: 32px; align-items: center; z-index: 10;
+  background: rgba(0,0,0,0.7); padding: 8px 24px; border-radius: 8px;
+  pointer-events: none;
+}
+.ui-item { color: #ccc; font-size: 0.9rem; }
+.ui-item span { color: #fff; font-weight: bold; }
+.hp-bar { width: 120px; height: 10px; background: #333; border-radius: 5px; overflow: hidden; display: inline-block; vertical-align: middle; margin-left: 6px; }
+.hp-fill { height: 100%; background: #4caf50; transition: width 0.2s; border-radius: 5px; }
+.hp-fill.danger { background: #f44336; }
+#msg {
+  position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%);
+  font-size: 2.5rem; font-weight: bold; color: #fff; pointer-events: none;
+  text-shadow: 0 0 20px rgba(255,255,255,0.5); z-index: 20;
+  transition: opacity 0.3s;
+}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <div class="ui-item">🏆 击杀: <span id="kills">0</span></div>
+  <div class="ui-item">💀 阵亡: <span id="deaths">0</span></div>
+  <div class="ui-item">
+    生命 <div class="hp-bar" id="hpBar"><div class="hp-fill" id="hpFill" style="width:100%"></div></div>
+  </div>
+</div>
+<div id="msg"></div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = 1200, H = 800;
+canvas.width = W; canvas.height = H;
+
+// Input
+const keys = {};
+let mouse = {x: W/2, y: H/2, down: false};
+window.addEventListener('keydown', e => { keys[e.key.toLowerCase()] = true; e.preventDefault(); });
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; e.preventDefault(); });
+canvas.addEventListener('mousemove', e => { mouse.x = e.offsetX; mouse.y = e.offsetY; });
+canvas.addEventListener('mousedown', () => { mouse.down = true; });
+canvas.addEventListener('mouseup', () => { mouse.down = false; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+// Game state
+let player, enemies, bullets, particles, walls;
+let kills = 0, deaths = 0;
+let wave = 1;
+let waveTimer = 0;
+let gameRunning = true;
+let msgText = '';
+let msgAlpha = 0;
+
+// Classes
+class Tank {
+  constructor(x, y, color, isPlayer = false) {
+    this.x = x; this.y = y;
+    this.color = color;
+    this.isPlayer = isPlayer;
+    this.angle = isPlayer ? -Math.PI/2 : Math.random() * Math.PI * 2;
+    this.speed = isPlayer ? 3.5 : 1.5 + Math.random() * 0.5;
+    this.size = 16;
+    this.hp = isPlayer ? 100 : 30 + wave * 10;
+    this.maxHp = this.hp;
+    this.cooldown = 0;
+    this.fireRate = isPlayer ? 15 : 50 + Math.random() * 40;
+    this.alive = true;
+    this.aiTimer = 0;
+    this.aiTargetAngle = this.angle;
+    this.aiShootDelay = 60 + Math.random() * 120;
+  }
+
+  update() {
+    if (!this.alive) return;
+    if (this.cooldown > 0) this.cooldown--;
+    if (this.isPlayer) {
+      let dx = 0, dy = 0;
+      if (keys['w'] || keys['arrowup']) dy -= 1;
+      if (keys['s'] || keys['arrowdown']) dy += 1;
+      if (keys['a'] || keys['arrowleft']) dx -= 1;
+      if (keys['d'] || keys['arrowright']) dx += 1;
+      if (dx !== 0 || dy !== 0) {
+        const len = Math.hypot(dx, dy);
+        dx /= len; dy /= len;
+        this.x += dx * this.speed;
+        this.y += dy * this.speed;
+      }
+      this.angle = Math.atan2(mouse.y - this.y, mouse.x - this.x);
+      if ((mouse.down) && this.cooldown <= 0) {
+        this.shoot();
+        this.cooldown = this.fireRate;
+      }
+    } else {
+      this.aiUpdate();
+    }
+    this.x = Math.max(this.size, Math.min(W - this.size, this.x));
+    this.y = Math.max(this.size, Math.min(H - this.size, this.y));
+    for (const w of walls) {
+      if (this.collidesWith(w)) {
+        const cx = Math.max(w.x, Math.min(this.x, w.x + w.w));
+        const cy = Math.max(w.y, Math.min(this.y, w.y + w.h));
+        const dx = this.x - cx, dy = this.y - cy;
+        const dist = Math.hypot(dx, dy);
+        if (dist < this.size && dist > 0) {
+          this.x = cx + (dx / dist) * this.size;
+          this.y = cy + (dy / dist) * this.size;
+        }
+      }
+    }
+    if (!this.isPlayer && player.alive) {
+      const dx = this.x - player.x, dy = this.y - player.y;
+      if (Math.hypot(dx, dy) < this.size + player.size) {
+        this.x += dx * 0.1; this.y += dy * 0.1;
+      }
+    }
+  }
+
+  aiUpdate() {
+    this.aiTimer--;
+    if (this.aiTimer <= 0) {
+      this.aiTimer = 40 + Math.floor(Math.random() * 80);
+      if (player.alive) {
+        const dx = player.x - this.x, dy = player.y - this.y;
+        const dist = Math.hypot(dx, dy);
+        this.aiTargetAngle = Math.atan2(dy, dx);
+        if (dist > 250) {
+          this.x += Math.cos(this.aiTargetAngle) * this.speed;
+          this.y += Math.sin(this.aiTargetAngle) * this.speed;
+        } else if (dist < 120) {
+          this.x -= Math.cos(this.aiTargetAngle) * this.speed;
+          this.y -= Math.sin(this.aiTargetAngle) * this.speed;
+        } else {
+          const strafe = this.aiTargetAngle + Math.PI/2 * (Math.random() > 0.5 ? 1 : -1);
+          this.x += Math.cos(strafe) * this.speed * 0.6;
+          this.y += Math.sin(strafe) * this.speed * 0.6;
+        }
+      }
+    }
+    let aDiff = this.aiTargetAngle - this.angle;
+    while (aDiff > Math.PI) aDiff -= Math.PI * 2;
+    while (aDiff < -Math.PI) aDiff += Math.PI * 2;
+    this.angle += aDiff * 0.08;
+    if (player.alive) {
+      const dx = player.x - this.x, dy = player.y - this.y;
+      const aimDiff = Math.abs(Math.atan2(dy, dx) - this.angle);
+      this.aiShootDelay--;
+      if (aimDiff < 0.3 && this.aiShootDelay <= 0 && this.cooldown <= 0 && Math.hypot(dx, dy) < 600) {
+        this.shoot();
+        this.cooldown = this.fireRate;
+        this.aiShootDelay = 60 + Math.random() * 120;
+      }
+    }
+  }
+
+  shoot() {
+    bullets.push(new Bullet(this.x + Math.cos(this.angle) * this.size,
+      this.y + Math.sin(this.angle) * this.size, this.angle, this.isPlayer));
+  }
+
+  collidesWith(w) {
+    const cx = Math.max(w.x, Math.min(this.x, w.x + w.w));
+    const cy = Math.max(w.y, Math.min(this.y, w.y + w.h));
+    return Math.hypot(this.x - cx, this.y - cy) < this.size;
+  }
+
+  hit(dmg) {
+    this.hp -= dmg;
+    if (this.hp <= 0) {
+      this.hp = 0;
+      this.alive = false;
+      this.explode();
+      return true;
+    }
+    return false;
+  }
+
+  explode() {
+    for (let i = 0; i < 20; i++) {
+      particles.push(new Particle(this.x, this.y, this.color));
+    }
+  }
+
+  draw(ctx) {
+    if (!this.alive) return;
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.angle);
+    // Body
+    ctx.fillStyle = this.color;
+    ctx.fillRect(-this.size, -this.size * 0.7, this.size * 2, this.size * 1.4);
+    // Treads
+    ctx.fillStyle = '#222';
+    ctx.fillRect(-this.size - 3, -this.size * 0.9, this.size * 2 + 6, this.size * 0.25);
+    ctx.fillRect(-this.size - 3, this.size * 0.65, this.size * 2 + 6, this.size * 0.25);
+    // Turret (barrel)
+    ctx.fillStyle = this.isPlayer ? '#5c9' : '#d44';
+    ctx.fillRect(this.size * 0.4, -3, this.size * 1.2, 6);
+    // Hatch
+    ctx.fillStyle = '#333';
+    ctx.beginPath();
+    ctx.arc(0, 0, this.size * 0.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#555';
+    ctx.beginPath();
+    ctx.arc(0, 0, this.size * 0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+class Bullet {
+  constructor(x, y, angle, fromPlayer) {
+    this.x = x; this.y = y;
+    this.vx = Math.cos(angle) * 7;
+    this.vy = Math.sin(angle) * 7;
+    this.fromPlayer = fromPlayer;
+    this.alive = true;
+    this.trail = [];
+  }
+  update() {
+    this.trail.push({x: this.x, y: this.y});
+    if (this.trail.length > 8) this.trail.shift();
+    this.x += this.vx; this.y += this.vy;
+    if (this.x < 0 || this.x > W || this.y < 0 || this.y > H) this.alive = false;
+    for (const w of walls) {
+      if (this.x >= w.x && this.x <= w.x + w.w && this.y >= w.y && this.y <= w.y + w.h) {
+        this.alive = false;
+        for (let i = 0; i < 5; i++)
+          particles.push(new Particle(this.x, this.y, '#ff8'));
+        return;
+      }
+    }
+  }
+  draw(ctx) {
+    if (!this.alive) return;
+    // Trail
+    for (let i = 0; i < this.trail.length; i++) {
+      const t = this.trail[i];
+      const alpha = i / this.trail.length;
+      ctx.fillStyle = `rgba(255,200,50,${alpha * 0.5})`;
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, 2 + alpha * 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#ff0';
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+class Particle {
+  constructor(x, y, color) {
+    this.x = x; this.y = y;
+    this.vx = (Math.random() - 0.5) * 5;
+    this.vy = (Math.random() - 0.5) * 5;
+    this.life = 1;
+    this.decay = 0.02 + Math.random() * 0.04;
+    this.color = color;
+    this.size = 1.5 + Math.random() * 3.5;
+  }
+  update() { this.x += this.vx; this.y += this.vy; this.life -= this.decay; }
+  draw(ctx) {
+    if (this.life <= 0) return;
+    ctx.globalAlpha = this.life;
+    ctx.fillStyle = this.color;
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+class Wall {
+  constructor(x, y, w, h) {
+    this.x = x; this.y = y; this.w = w; this.h = h;
+  }
+  draw(ctx) {
+    ctx.fillStyle = '#3a3a4a';
+    ctx.fillRect(this.x, this.y, this.w, this.h);
+    ctx.strokeStyle = '#555';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(this.x, this.y, this.w, this.h);
+    // Inner lines
+    ctx.strokeStyle = '#444';
+    ctx.lineWidth = 1;
+    if (this.w > this.h) {
+      ctx.beginPath();
+      ctx.moveTo(this.x, this.y + this.h/2);
+      ctx.lineTo(this.x + this.w, this.y + this.h/2);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(this.x + this.w/2, this.y);
+      ctx.lineTo(this.x + this.w/2, this.y + this.h);
+      ctx.stroke();
+    }
+  }
+}
+
+function generateMap() {
+  walls = [];
+  // Border walls
+  // Scatter walls
+  const layouts = [
+    {x: 100, y: 100, w: 180, h: 20},
+    {x: 100, y: 100, w: 20, h: 180},
+    {x: 260, y: 100, w: 20, h: 180},
+    {x: 400, y: 100, w: 200, h: 20},
+    {x: 500, y: 140, w: 20, h: 200},
+    {x: 700, y: 100, w: 20, h: 250},
+    {x: 740, y: 100, w: 160, h: 20},
+    {x: 900, y: 100, w: 200, h: 20},
+    {x: 920, y: 140, w: 20, h: 200},
+    {x: 100, y: 300, w: 20, h: 200},
+    {x: 140, y: 500, w: 200, h: 20},
+    {x: 340, y: 400, w: 20, h: 180},
+    {x: 400, y: 400, w: 120, h: 20},
+    {x: 560, y: 380, w: 20, h: 200},
+    {x: 600, y: 400, w: 180, h: 20},
+    {x: 780, y: 400, w: 20, h: 200},
+    {x: 820, y: 400, w: 160, h: 20},
+    {x: 980, y: 400, w: 120, h: 20},
+    {x: 980, y: 300, w: 20, h: 120},
+    {x: 100, y: 600, w: 180, h: 20},
+    {x: 100, y: 640, w: 20, h: 100},
+    {x: 280, y: 620, w: 200, h: 20},
+    {x: 300, y: 660, w: 20, h: 80},
+    {x: 500, y: 620, w: 20, h: 140},
+    {x: 540, y: 640, w: 160, h: 20},
+    {x: 700, y: 640, w: 20, h: 120},
+    {x: 740, y: 640, w: 200, h: 20},
+    {x: 940, y: 600, w: 20, h: 160},
+    {x: 940, y: 600, w: 160, h: 20},
+    // Center blocks
+    {x: 380, y: 280, w: 40, h: 40},
+    {x: 560, y: 280, w: 40, h: 40},
+    {x: 620, y: 280, w: 40, h: 40},
+    {x: 780, y: 280, w: 40, h: 40},
+    {x: 380, y: 500, w: 40, h: 40},
+    {x: 560, y: 500, w: 40, h: 40},
+    {x: 620, y: 500, w: 40, h: 40},
+    {x: 780, y: 500, w: 40, h: 40},
+  ];
+  for (const l of layouts) walls.push(new Wall(l.x, l.y, l.w, l.h));
+}
+
+function spawnEnemies(count) {
+  for (let i = 0; i < count; i++) {
+    let x, y, ok;
+    for (let tries = 0; tries < 50; tries++) {
+      x = 60 + Math.random() * (W - 120);
+      y = 60 + Math.random() * (H - 120);
+      ok = true;
+      if (Math.hypot(x - player.x, y - player.y) < 200) { ok = false; continue; }
+      for (const w of walls) {
+        const cx = Math.max(w.x, Math.min(x, w.x + w.w));
+        const cy = Math.max(w.y, Math.min(y, w.y + w.h));
+        if (Math.hypot(x - cx, y - cy) < 40) { ok = false; break; }
+      }
+      for (const e of enemies) {
+        if (Math.hypot(x - e.x, y - e.y) < 40) { ok = false; break; }
+      }
+      if (ok) break;
+    }
+    if (ok) enemies.push(new Tank(x, y, '#e04040'));
+  }
+}
+
+function showMsg(text, duration = 120) {
+  msgText = text;
+  msgAlpha = 1;
+  const fadeOut = () => {
+    msgAlpha -= 0.02;
+    if (msgAlpha > 0) requestAnimationFrame(fadeOut);
+    else msgText = '';
+  };
+  setTimeout(fadeOut, duration);
+}
+
+function respawn() {
+  deaths++;
+  document.getElementById('deaths').textContent = deaths;
+  player.x = W/2; player.y = H - 80;
+  player.alive = true;
+  player.hp = player.maxHp;
+  player.angle = -Math.PI/2;
+}
+
+function restartGame() {
+  enemies = [];
+  bullets = [];
+  particles = [];
+  kills = 0;
+  deaths = 0;
+  wave = 1;
+  document.getElementById('kills').textContent = '0';
+  document.getElementById('deaths').textContent = '0';
+  player = new Tank(W/2, H - 80, '#4a8', true);
+  generateMap();
+  spawnEnemies(3);
+  gameRunning = true;
+  showMsg('第一波!', 1500);
+}
+
+// Init
+generateMap();
+player = new Tank(W/2, H - 80, '#4a8', true);
+enemies = [];
+bullets = [];
+particles = [];
+spawnEnemies(3);
+showMsg('鼠标瞄准 · 点击射击 · WASD 移动', 3000);
+
+function gameLoop() {
+  if (!gameRunning) { requestAnimationFrame(gameLoop); return; }
+
+  // Update
+  player.update();
+  if (!player.alive) {
+    bullets = bullets.filter(b => b.fromPlayer);
+    enemies.forEach(e => e.update());
+    // Respawn after 2s
+    if (!player._deathTime) player._deathTime = performance.now();
+    if (performance.now() - player._deathTime > 2000) {
+      respawn();
+      player._deathTime = null;
+    }
+  } else {
+    player._deathTime = null;
+  }
+
+  for (const e of enemies) e.update();
+
+  for (const b of bullets) {
+    b.update();
+    if (!b.alive) continue;
+    if (b.fromPlayer) {
+      for (const e of enemies) {
+        if (!e.alive) continue;
+        if (Math.hypot(b.x - e.x, b.y - e.y) < e.size + 4) {
+          b.alive = false;
+          if (e.hit(25)) {
+            kills++;
+            document.getElementById('kills').textContent = kills;
+            showMsg('击杀! 💥', 800);
+          }
+          for (let i = 0; i < 8; i++)
+            particles.push(new Particle(b.x, b.y, '#ff8'));
+          break;
+        }
+      }
+    } else if (player.alive) {
+      if (Math.hypot(b.x - player.x, b.y - player.y) < player.size + 4) {
+        b.alive = false;
+        if (player.hit(20)) {
+          showMsg('你被摧毁了!', 1500);
+        }
+        for (let i = 0; i < 8; i++)
+          particles.push(new Particle(b.x, b.y, '#f44'));
+      }
+    }
+  }
+
+  for (const p of particles) p.update();
+
+  // Cleanup
+  enemies = enemies.filter(e => e.alive);
+  bullets = bullets.filter(b => b.alive);
+  particles = particles.filter(p => p.life > 0);
+
+  // Wave management
+  if (enemies.length === 0) {
+    waveTimer--;
+    if (waveTimer <= 0) {
+      wave++;
+      spawnEnemies(2 + wave * 2);
+      showMsg(`第 ${wave} 波!`, 2000);
+      waveTimer = 120;
+    }
+  } else {
+    waveTimer = 120;
+  }
+
+  // Update HP bar
+  const hpPct = Math.max(0, player.hp / player.maxHp * 100);
+  const hpFill = document.getElementById('hpFill');
+  hpFill.style.width = hpPct + '%';
+  if (hpPct < 30) hpFill.classList.add('danger');
+  else hpFill.classList.remove('danger');
+
+  // Draw
+  ctx.fillStyle = '#1a1a24';
+  ctx.fillRect(0, 0, W, H);
+
+  // Grid
+  ctx.strokeStyle = '#1e1e2a';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y < H; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+  for (const w of walls) w.draw(ctx);
+  for (const p of particles) p.draw(ctx);
+  for (const b of bullets) b.draw(ctx);
+  for (const e of enemies) e.draw(ctx);
+  player.draw(ctx);
+
+  // Crosshair
+  if (player.alive) {
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(mouse.x, mouse.y, 10, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(mouse.x - 14, mouse.y); ctx.lineTo(mouse.x - 6, mouse.y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(mouse.x + 6, mouse.y); ctx.lineTo(mouse.x + 14, mouse.y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(mouse.x, mouse.y - 14); ctx.lineTo(mouse.x, mouse.y - 6); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(mouse.x, mouse.y + 6); ctx.lineTo(mouse.x, mouse.y + 14); ctx.stroke();
+  }
+
+  // Message
+  if (msgText) {
+    ctx.fillStyle = `rgba(255,255,255,${msgAlpha})`;
+    ctx.font = 'bold 36px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(msgText, W/2, H/2 - 40);
+  }
+
+  // Wave info
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.font = '14px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(`第 ${wave} 波 · 剩余 ${enemies.length} 敌人`, W - 20, 28);
+
+  requestAnimationFrame(gameLoop);
+}
+
+requestAnimationFrame(gameLoop);
+</script>
+</body>
+</html>
